@@ -18,7 +18,7 @@ into your build.zig.zon.
 (This requires at least Zig 0.16.)
 
 ```bash
-zig fetch --save "https://github.com/sondalex/temp.zig/archive/refs/main/support_v0_16.tar.gz"
+zig fetch --save "https://github.com/sondalex/temp.zig/archive/refs/heads/support_v0_16.tar.gz"
 ```
 
 Then, import the dependency in your build.zig:
@@ -67,7 +67,7 @@ var temp_dir = try temp.TempDir.create(
     },
     environ,
 );
-defer temp_file.deinit();
+defer temp_dir.deinit();
 
 ```
 
