@@ -11,22 +11,14 @@ Cross-platform temporary files and directories in Zig.
 Supported operating systems:
 Unix-like systems and Windows.
 
-## API reference
-
-Auto-generated API Reference for the library is available at
-<https://abhinav.github.io/temp.zig/>.
-
-Note that Zig's autodoc is currently in beta.
-Some links may be broken in the generated website.
-
 ## Installation
 
 Use `zig fetch --save` to pull a version of the library
 into your build.zig.zon.
-(This requires at least Zig 0.11.)
+(This requires at least Zig 0.16.)
 
 ```bash
-zig fetch --save "https://github.com/abhinav/temp.zig/archive/0.3.0.tar.gz"
+zig fetch --save "https://github.com/sondalex/temp.zig/archive/refs/main/support_v0_16.tar.gz"
 ```
 
 Then, import the dependency in your build.zig:
@@ -48,6 +40,35 @@ And add it to the artifacts that need it:
         // ...
     });
     exe.root_module.addImport("temp", temp.module("temp"));
+```
+
+## Usage
+
+
+```zig
+const temp = @import("temp");
+
+
+var temp_file = try temp.TempFile.create(
+    allocator,
+    io,
+    .{
+        .pattern = "archive-*.zip",
+    },
+    environ,
+);
+defer temp_file.deinit();
+
+var temp_dir = try temp.TempDir.create(
+    allocator,
+    io,
+    .{
+        .pattern = "archive-*.zip",
+    },
+    environ,
+);
+defer temp_file.deinit();
+
 ```
 
 ## License

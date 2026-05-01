@@ -9,16 +9,16 @@
 //! and delete the temporary artifact.
 //!
 //! ```
-//! var tmp_dir = try TempDir.create(allocator, {});
+//! var tmp_dir = try TempDir.create(io, allocator, .{}, environ);
 //! defer tmp_dir.deinit();
 //! ```
 //!
 //! Use the `pattern` option to change the name of the temporary resource.
 //!
 //! ```
-//! var tmp_file = try TempFile.create(allocator, .{
+//! var tmp_file = try TempFile.create(io, allocator,.{
 //!    .pattern = "foo-*.txt",
-//! });
+//! }, environ);
 //! defer tmp_file.deinit();
 //! ```
 //!
@@ -30,10 +30,10 @@
 //!
 //! ```
 //! var dir = try tmp_dir.open(.{});
-//! defer dir.close();
+//! defer dir.close(io);
 //!
 //! const file = try tmp_file.open(.{ .mode = .read_write });
-//! defer file.close();
+//! defer file.close(io);
 //! ```
 //!
 //! # Global temporary directory
@@ -73,6 +73,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Environ = std.process.Environ;
 const temp = @This();
 
 // OS-specific errors.
@@ -83,18 +85,22 @@ const is_unix = blk: {
     if (tag.isDarwin() or tag.isBSD()) break :blk true;
 
     break :blk switch (tag) {
-        .aix, .hurd, .linux, .plan9, .solaris => true,
+        .hurd, .linux, .plan9 => true,
         else => false,
     };
 };
+
+var prng = std.Random.DefaultPrng.init(0);
+const random = prng.random();
 
 /// TempDir is a temporary directory that is deleted when deinit is called.
 /// Construct one with `TempDir.create`.
 pub const TempDir = struct {
     allocator: Allocator,
+    io: Io,
 
     /// Parent directory of the temporary directory.
-    parent_dir: std.fs.Dir,
+    parent_dir: std.Io.Dir,
     should_close_parent: bool,
 
     /// Basename of the temporary directory inside `parent_dir`.
@@ -107,7 +113,7 @@ pub const TempDir = struct {
         /// Parent directory to create the temporary directory in.
         /// If null, the system-level global temporary directory is used.
         /// See `system_dir`.
-        parent: ?std.fs.Dir = null,
+        parent: ?std.Io.Dir = null,
 
         /// Pattern for the directory name.
         /// The last `*` in the pattern is replaced with a random string.
@@ -125,7 +131,7 @@ pub const TempDir = struct {
         /// This is a rare error that can occur if the system is under heavy load.
         /// Consider using a different pattern, or use a different parent directory.
         PathAlreadyExists,
-    } || Allocator.Error || std.fs.File.OpenError || std.posix.MakeDirError || OSError;
+    } || Allocator.Error || std.Io.File.OpenError || OSError || std.Io.Dir.CreateDirError;
 
     /// Creates a unique new directory,
     /// guaranteeing that the directory did not exist before the call.
@@ -137,18 +143,18 @@ pub const TempDir = struct {
     ///
     /// Returns `CreateError.PathAlreadyExists` if a unique name could not be
     /// found after several attempts.
-    pub fn create(alloc: Allocator, opts: CreateOptions) CreateError!TempDir {
-        assert(std.mem.indexOf(u8, opts.pattern, std.fs.path.sep_str) == null); // must not contain path separator
+    pub fn create(io: Io, alloc: Allocator, opts: CreateOptions, environ: Environ) CreateError!TempDir {
+        assert(std.mem.indexOf(u8, opts.pattern, std.Io.Dir.path.sep_str) == null); // must not contain path separator
 
-        var parent_dir = opts.parent orelse try system_dir();
+        var parent_dir = opts.parent orelse try system_dir(io, environ);
         const should_close_parent = opts.parent == null;
-        errdefer if (should_close_parent) parent_dir.close(); // we own parent_dir
+        errdefer if (should_close_parent) parent_dir.close(io); // we own parent_dir
 
         var it = try NameGenerator.init(alloc, opts.pattern, 1000);
         defer it.deinit();
 
         while (try it.next()) |basename| {
-            parent_dir.makeDir(basename) catch |err| {
+            parent_dir.createDir(io, basename, std.Io.File.Permissions.default_dir) catch |err| {
                 if (err == error.PathAlreadyExists) {
                     // Try again with a different random string.
                     continue;
@@ -159,6 +165,7 @@ pub const TempDir = struct {
             return TempDir{
                 .retain = opts.retain,
                 .allocator = alloc,
+                .io = io,
                 .basename = try alloc.dupe(u8, basename),
                 .parent_dir = parent_dir,
                 .should_close_parent = should_close_parent,
@@ -170,18 +177,18 @@ pub const TempDir = struct {
 
     /// Returns a handle to the temporary directory.
     /// The handle is a system resource and must be closed by the caller.
-    pub fn open(self: *const TempDir, opts: std.fs.Dir.OpenOptions) std.fs.Dir.OpenError!std.fs.Dir {
-        return self.parent_dir.openDir(self.basename, opts);
+    pub fn open(self: *const TempDir, opts: std.Io.Dir.OpenOptions) std.Io.Dir.OpenError!std.Io.Dir {
+        return self.parent_dir.openDir(self.io, self.basename, opts);
     }
 
     /// Frees up resources held by the TempDir.
     /// Deletes the temporary directory unless `retain` is true.
     pub fn deinit(self: *TempDir) void {
         if (!self.retain) {
-            self.parent_dir.deleteTree(self.basename) catch {};
+            self.parent_dir.deleteTree(self.io, self.basename) catch {};
         }
         if (self.should_close_parent) {
-            self.parent_dir.close();
+            self.parent_dir.close(self.io);
         }
         self.allocator.free(self.basename);
     }
@@ -189,17 +196,24 @@ pub const TempDir = struct {
 
 test TempDir {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const environ = std.testing.environ;
 
-    var tmp_dir = try TempDir.create(alloc, .{
-        .pattern = "test-data-*",
-    });
+    var tmp_dir = try TempDir.create(
+        io,
+        alloc,
+        .{
+            .pattern = "test-data-*",
+        },
+        environ,
+    );
     defer tmp_dir.deinit();
 
     var dir = try tmp_dir.open(.{});
-    defer dir.close();
+    defer dir.close(io);
 
-    const f = try dir.createFile("foo.txt", .{});
-    f.close();
+    const f = try dir.createFile(io, "foo.txt", .{});
+    f.close(io);
 }
 
 /// Create a new temporary directory in the system's global temporary directory.
@@ -209,21 +223,23 @@ test TempDir {
 /// The last `*` in the pattern is replaced with a random string.
 ///
 /// For additional options, use `TempDir.create`.
-pub fn create_dir(alloc: Allocator, pattern: []const u8) !TempDir {
-    return try TempDir.create(alloc, .{ .pattern = pattern });
+pub fn create_dir(io: Io, alloc: Allocator, pattern: []const u8, environ: Environ) !TempDir {
+    return try TempDir.create(io, alloc, .{ .pattern = pattern }, environ);
 }
 
 test create_dir {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const environ = std.testing.environ;
 
-    var tmp_dir = try temp.create_dir(alloc, "test-data-*");
+    var tmp_dir = try temp.create_dir(io, alloc, "test-data-*", environ);
     defer tmp_dir.deinit();
 
     var dir = try tmp_dir.open(.{});
-    defer dir.close();
+    defer dir.close(io);
 
-    const f = try dir.createFile("foo.txt", .{});
-    f.close();
+    const f = try dir.createFile(io, "foo.txt", .{});
+    f.close(io);
 }
 
 test "TempDir multiple threads" {
@@ -235,18 +251,25 @@ test "TempDir multiple threads" {
     const NumWorkers = 10;
 
     const Worker = struct {
-        fn run(alloc: Allocator, parent: std.fs.Dir) !void {
+        fn run(alloc: Allocator, io: Io, parent: std.Io.Dir) !void {
             for (0..NumIterations) |_| {
-                var tmp_dir = try TempDir.create(alloc, .{
-                    .parent = parent,
-                    .pattern = "foo*",
-                });
+                const environ = std.testing.environ;
+                var tmp_dir = try TempDir.create(
+                    io,
+                    alloc,
+                    .{
+                        .parent = parent,
+                        .pattern = "foo*",
+                    },
+                    environ,
+                );
                 tmp_dir.deinit();
             }
         }
     };
 
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
 
     var parent = std.testing.tmpDir(.{ .iterate = true });
     defer parent.cleanup();
@@ -254,7 +277,7 @@ test "TempDir multiple threads" {
     var workers: [NumWorkers]std.Thread = undefined;
     for (0..NumWorkers) |worker_idx| {
         // This will leak on error, but that's fine for a test.
-        workers[worker_idx] = try std.Thread.spawn(.{}, Worker.run, .{ alloc, parent.dir });
+        workers[worker_idx] = try std.Thread.spawn(.{}, Worker.run, .{ alloc, io, parent.dir });
     }
 
     for (0..NumWorkers) |i| workers[i].join();
@@ -262,7 +285,7 @@ test "TempDir multiple threads" {
     // Verify that everything was cleaned up after the workers exit.
     var it = parent.dir.iterate();
     var failed = false;
-    while (try it.next()) |ent| {
+    while (try it.next(io)) |ent| {
         std.log.err("unexpected child: {s}\n", .{ent.name});
         failed = true;
     }
@@ -273,9 +296,10 @@ test "TempDir multiple threads" {
 /// Construct one with `TempFile.create`.
 pub const TempFile = struct {
     allocator: Allocator,
+    io: Io,
 
     /// Parent directory of the temporary file.
-    parent_dir: std.fs.Dir,
+    parent_dir: std.Io.Dir,
     should_close_parent: bool,
 
     /// Basename of the temporary file inside `parent_dir`.
@@ -288,7 +312,7 @@ pub const TempFile = struct {
         /// Parent directory to create the temporary directory in.
         /// If null, the system-level global temporary directory is used.
         /// See `system_dir`.
-        parent: ?std.fs.Dir = null,
+        parent: ?std.Io.Dir = null,
 
         /// Pattern for the directory name.
         /// The last `*` in the pattern is replaced with a random string.
@@ -302,7 +326,7 @@ pub const TempFile = struct {
     };
 
     pub const CreateError = error{PathAlreadyExists} ||
-        Allocator.Error || std.fs.File.OpenError || OSError;
+        Allocator.Error || std.Io.File.OpenError || OSError;
 
     /// Creates a unique new file in read-write mode,
     /// guaranteeing that the file did not exist before the call.
@@ -314,18 +338,18 @@ pub const TempFile = struct {
     ///
     /// Returns error.PathAlreadyExists if a unique name could not be found
     /// after several attempts.
-    pub fn create(alloc: Allocator, opts: CreateOptions) CreateError!TempFile {
-        assert(std.mem.indexOf(u8, opts.pattern, std.fs.path.sep_str) == null); // must not contain path separator
+    pub fn create(io: Io, alloc: Allocator, opts: CreateOptions, environ: Environ) CreateError!TempFile {
+        assert(std.mem.indexOf(u8, opts.pattern, std.Io.Dir.path.sep_str) == null); // must not contain path separator
 
-        var parent_dir = opts.parent orelse try system_dir();
+        var parent_dir = opts.parent orelse try system_dir(io, environ);
         const should_close_parent = opts.parent == null;
-        errdefer if (should_close_parent) parent_dir.close(); // we own parent_dir
+        errdefer if (should_close_parent) parent_dir.close(io); // we own parent_dir
 
         var it = try NameGenerator.init(alloc, opts.pattern, 1000);
         defer it.deinit();
 
         while (try it.next()) |basename| {
-            const file = parent_dir.createFile(basename, .{
+            const file = parent_dir.createFile(io, basename, .{
                 .exclusive = true,
             }) catch |err| {
                 if (err == error.PathAlreadyExists) {
@@ -334,11 +358,12 @@ pub const TempFile = struct {
                 }
                 return err;
             };
-            file.close();
+            file.close(io);
 
             return TempFile{
                 .retain = opts.retain,
                 .allocator = alloc,
+                .io = io,
                 .basename = try alloc.dupe(u8, basename),
                 .parent_dir = parent_dir,
                 .should_close_parent = should_close_parent,
@@ -350,18 +375,18 @@ pub const TempFile = struct {
 
     /// Returns a handle to the temporary file.
     /// The handle is a system resource and must be closed by the caller.
-    pub fn open(self: *const TempFile, opts: std.fs.File.OpenFlags) std.fs.File.OpenError!std.fs.File {
-        return self.parent_dir.openFile(self.basename, opts);
+    pub fn open(self: *const TempFile, opts: std.Io.File.OpenFlags) std.Io.File.OpenError!std.Io.File {
+        return self.parent_dir.openFile(self.io, self.basename, opts);
     }
 
     /// Frees up resources held by the TempFile.
     /// Deletes the temporary file unless `retain` is true.
     pub fn deinit(self: *TempFile) void {
         if (!self.retain) {
-            self.parent_dir.deleteFile(self.basename) catch {};
+            self.parent_dir.deleteFile(self.io, self.basename) catch {};
         }
         if (self.should_close_parent) {
-            self.parent_dir.close();
+            self.parent_dir.close(self.io);
         }
         self.allocator.free(self.basename);
     }
@@ -369,23 +394,30 @@ pub const TempFile = struct {
 
 test TempFile {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const environ = std.testing.environ;
 
-    var tmp_file: TempFile = try TempFile.create(alloc, .{
-        .pattern = "data*.txt",
-    });
+    var tmp_file: TempFile = try TempFile.create(
+        io,
+        alloc,
+        .{
+            .pattern = "data*.txt",
+        },
+        environ,
+    );
     defer tmp_file.deinit();
 
     var buf: [1024]u8 = undefined;
 
-    var f: std.fs.File = try tmp_file.open(.{ .mode = .read_write });
-    defer f.close();
+    var f: std.Io.File = try tmp_file.open(.{ .mode = .read_write });
+    defer f.close(io);
 
-    var writer = f.writer(&buf);
+    var writer = f.writer(io, &buf);
     var w = &writer.interface;
     try w.writeAll("hello\nworld\n");
     try w.flush();
 
-    var reader = f.reader(&buf);
+    var reader = f.reader(io, &buf);
     var r = &reader.interface;
 
     const got = try r.allocRemaining(alloc, .unlimited);
@@ -401,19 +433,28 @@ test TempFile {
 /// The last `*` in the pattern is replaced with a random string.
 ///
 /// For additional options, use `TempFile.create`.
-pub fn create_file(alloc: Allocator, pattern: []const u8) !TempFile {
-    return try TempFile.create(alloc, .{ .pattern = pattern });
+pub fn create_file(io: Io, alloc: Allocator, pattern: []const u8, environ: Environ) !TempFile {
+    return try TempFile.create(
+        io,
+        alloc,
+        .{ .pattern = pattern },
+        environ,
+    );
 }
 
 test create_file {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const environ = std.testing.environ;
 
-    var tmp_file = try temp.create_file(alloc, "data*.txt");
+    var tmp_file = try temp.create_file(io, alloc, "data*.txt", environ);
     defer tmp_file.deinit();
 
     const f = try tmp_file.open(.{ .mode = .read_write });
-    try f.writeAll("hello\nworld\n");
-    f.close();
+    var file_buffer: [4096]u8 = undefined;
+    var w = f.writer(io, &file_buffer);
+    try w.interface.writeAll("hello\nworld\n");
+    f.close(io);
 }
 
 test "TempFile multiple threads" {
@@ -425,18 +466,20 @@ test "TempFile multiple threads" {
     const NumWorkers = 10;
 
     const Worker = struct {
-        fn run(alloc: Allocator, parent: std.fs.Dir) !void {
+        fn run(alloc: Allocator, io: Io, parent: std.Io.Dir) !void {
             for (0..NumIterations) |_| {
-                var tmp_file = try TempFile.create(alloc, .{
+                const environ = std.testing.environ;
+                var tmp_file = try TempFile.create(io, alloc, .{
                     .parent = parent,
                     .pattern = "foo*.txt",
-                });
+                }, environ);
                 tmp_file.deinit();
             }
         }
     };
 
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
 
     var parent = std.testing.tmpDir(.{ .iterate = true });
     defer parent.cleanup();
@@ -444,7 +487,7 @@ test "TempFile multiple threads" {
     var workers: [NumWorkers]std.Thread = undefined;
     for (0..NumWorkers) |worker_idx| {
         // This will leak on error, but that's fine for a test.
-        workers[worker_idx] = try std.Thread.spawn(.{}, Worker.run, .{ alloc, parent.dir });
+        workers[worker_idx] = try std.Thread.spawn(.{}, Worker.run, .{ alloc, io, parent.dir });
     }
 
     for (0..NumWorkers) |i| workers[i].join();
@@ -452,7 +495,7 @@ test "TempFile multiple threads" {
     // Verify that everything was cleaned up after the workers exit.
     var it = parent.dir.iterate();
     var failed = false;
-    while (try it.next()) |ent| {
+    while (try it.next(io)) |ent| {
         std.log.err("unexpected child: {s}\n", .{ent.name});
         failed = true;
     }
@@ -461,22 +504,37 @@ test "TempFile multiple threads" {
 
 test "TempFile close without deleting" {
     const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const environ = std.testing.environ;
 
-    var tmp_dir = try TempDir.create(alloc, .{});
+    var tmp_dir = try TempDir.create(
+        io,
+        alloc,
+        .{},
+        environ,
+    );
     defer tmp_dir.deinit();
 
     var parent = try tmp_dir.open(.{});
-    defer parent.close();
+    defer parent.close(io);
 
-    var tmp_file = try TempFile.create(alloc, .{ .parent = parent });
+    var tmp_file = try TempFile.create(
+        io,
+        alloc,
+        .{ .parent = parent },
+        environ,
+    );
     defer tmp_file.deinit();
 
     const f = try tmp_file.open(.{ .mode = .read_write });
-    errdefer f.close();
-    try f.writeAll("hello\n");
-    f.close();
+    errdefer f.close(io);
 
-    _ = try parent.statFile(tmp_file.basename); // file should exist
+    var file_buffer: [4096]u8 = undefined;
+    var w = f.writer(io, &file_buffer);
+    try w.interface.writeAll("hello\n");
+    f.close(io);
+
+    _ = try parent.statFile(io, tmp_file.basename, .{}); // file should exist
 }
 
 /// Generates random names matching a pattern until a limit is reached.
@@ -538,7 +596,7 @@ const NameGenerator = struct {
         defer self.attempt += 1;
 
         var random_bytes: [random_bytes_count]u8 = undefined;
-        std.crypto.random.bytes(&random_bytes);
+        random.bytes(&random_bytes);
         var rand_buffer: [random_basename_len]u8 = undefined;
         const rand_part = std.fs.base64_encoder.encode(&rand_buffer, random_bytes[0..]);
 
@@ -598,23 +656,25 @@ const NameGenerator = struct {
     }
 };
 
-pub const SystemDirError = std.fs.File.OpenError || OSError;
+pub const SystemDirError = std.Io.File.OpenError || OSError;
 
 /// Returns a directory handle to the system-level global temporary directory.
 /// The returned handle is a system resource and must be closed
 /// to avoid leaking resources.
-pub fn system_dir() SystemDirError!std.fs.Dir {
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const n = system_dir_path(buf[0..]) catch |err| switch (err) {
+pub fn system_dir(io: Io, environ: Environ) SystemDirError!std.Io.Dir {
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = system_dir_path(buf[0..], environ) catch |err| switch (err) {
         error.NameTooLong => unreachable, // violates MAX_PATH_BYTES
-        else => return err,
+        // else => return err,
     };
-    return std.fs.openDirAbsolute(buf[0..n], .{});
+    return std.Io.Dir.openDirAbsolute(io, buf[0..n], .{});
 }
 
 test system_dir {
-    var dir = try system_dir();
-    defer dir.close();
+    const io = std.testing.io;
+    const environ = std.testing.environ;
+    var dir = try system_dir(io, environ);
+    defer dir.close(io);
 }
 
 pub const SystemDirPathError = error{NameTooLong} || OSError;
@@ -625,9 +685,9 @@ pub const SystemDirPathError = error{NameTooLong} || OSError;
 ///
 /// Typically, applications will want to create their own temporary directory
 /// within this directory.
-pub fn system_dir_path(buf: []u8) SystemDirPathError!usize {
+pub fn system_dir_path(buf: []u8, environ: Environ) SystemDirPathError!usize {
     if (is_unix) {
-        return system_dir_path_unix(buf);
+        return system_dir_path_unix(buf, environ);
     } else if (builtin.os.tag == .windows) {
         return windows.get_temp_path(buf);
     } else {
@@ -635,8 +695,8 @@ pub fn system_dir_path(buf: []u8) SystemDirPathError!usize {
     }
 }
 
-fn system_dir_path_unix(buf: []u8) error{NameTooLong}!usize {
-    const dir = std.posix.getenv("TMPDIR") orelse "/tmp";
+fn system_dir_path_unix(buf: []u8, environ: Environ) error{NameTooLong}!usize {
+    const dir = environ.getPosix("TMPDIR") orelse "/tmp";
     const dir_len = dir.len;
     if (dir_len > buf.len) {
         return error.NameTooLong;
@@ -647,8 +707,9 @@ fn system_dir_path_unix(buf: []u8) error{NameTooLong}!usize {
 }
 
 test system_dir_path {
+    const environ = std.testing.environ;
     var buf: [1024]u8 = undefined;
-    const n = try system_dir_path(buf[0..]);
+    const n = try system_dir_path(buf[0..], environ);
 
     const path = buf[0..n];
     try std.testing.expect(path.len > 0); // must be non-empty
@@ -658,9 +719,9 @@ pub const SystemDirPathAllocError = Allocator.Error || OSError;
 
 /// Variant of `system_dir_path` that allocates a buffer.
 /// The caller is responsible for freeing the buffer.
-pub fn system_dir_path_alloc(alloc: Allocator) SystemDirPathAllocError![]const u8 {
+pub fn system_dir_path_alloc(alloc: Allocator, environ: Environ) SystemDirPathAllocError![]const u8 {
     if (is_unix) {
-        return system_dir_path_alloc_unix(alloc);
+        return system_dir_path_alloc_unix(alloc, environ);
     } else if (builtin.os.tag == .windows) {
         return windows.get_temp_path_alloc(alloc);
     } else {
@@ -668,20 +729,21 @@ pub fn system_dir_path_alloc(alloc: Allocator) SystemDirPathAllocError![]const u
     }
 }
 
-fn system_dir_path_alloc_unix(alloc: Allocator) ![]const u8 {
-    const dir = std.posix.getenv("TMPDIR") orelse "/tmp";
+fn system_dir_path_alloc_unix(alloc: Allocator, environ: Environ) ![]const u8 {
+    const dir = environ.getPosix("TMPDIR") orelse "/tmp";
     return alloc.dupe(u8, dir);
 }
 
 test system_dir_path_alloc {
     const alloc = std.testing.allocator;
 
-    const path = try system_dir_path_alloc(alloc);
+    const environ = std.testing.environ;
+    const path = try system_dir_path_alloc(alloc, environ);
     defer alloc.free(path);
     try std.testing.expect(path.len > 0); // must be non-empty
 
     // Calling again should return the same path.
-    const path2 = try system_dir_path_alloc(alloc);
+    const path2 = try system_dir_path_alloc(alloc, environ);
     defer alloc.free(path2);
     try std.testing.expectEqualStrings(path, path2);
 }
